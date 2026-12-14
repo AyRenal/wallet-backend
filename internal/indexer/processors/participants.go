@@ -63,19 +63,43 @@ func participantsForLedgerKey(lk xdr.LedgerKey) *xdr.AccountId {
 }
 
 // participantsForMeta identifies the participants involved in a transaction meta by looping through the operations' changes.
+//
+// tripwire probe: reads the operations of every meta version, not only the V0 arm
+// (wallet-backend#677). Changed only to check that this line is what drops the sponsor;
+// not proposed as the upstream fix.
 func participantsForMeta(meta xdr.TransactionMeta) ([]xdr.AccountId, error) {
-	var participants []xdr.AccountId
-	if meta.Operations == nil {
-		return participants, nil
+	var opChanges []xdr.LedgerEntryChanges
+	switch meta.V {
+	case 0:
+		if meta.Operations != nil {
+			for _, op := range *meta.Operations {
+				opChanges = append(opChanges, op.Changes)
+			}
+		}
+	case 1:
+		for _, op := range meta.MustV1().Operations {
+			opChanges = append(opChanges, op.Changes)
+		}
+	case 2:
+		for _, op := range meta.MustV2().Operations {
+			opChanges = append(opChanges, op.Changes)
+		}
+	case 3:
+		for _, op := range meta.MustV3().Operations {
+			opChanges = append(opChanges, op.Changes)
+		}
+	case 4:
+		for _, op := range meta.MustV4().Operations {
+			opChanges = append(opChanges, op.Changes)
+		}
 	}
 
-	for _, op := range *meta.Operations {
-		var accounts []xdr.AccountId
-		accounts, err := participantsForChanges(op.Changes)
+	var participants []xdr.AccountId
+	for _, changes := range opChanges {
+		accounts, err := participantsForChanges(changes)
 		if err != nil {
 			return nil, fmt.Errorf("identifying participants for changes: %w", err)
 		}
-
 		participants = append(participants, accounts...)
 	}
 
