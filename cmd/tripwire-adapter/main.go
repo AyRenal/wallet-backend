@@ -19,6 +19,12 @@
 // would need real hash-sorted pairing (like the real reader does) for a multi-transaction
 // ledger, which this probe does not support.
 //
+// Transaction participants (transaction_participant observations) are different: they
+// come from wallet-backend's whole real ledger pipeline, indexer.ProcessLedger, which
+// pairs envelopes with meta by hash exactly as live ingestion does. That only works for a
+// corpus entry with a real transaction hash, so those observations are reported only for
+// ledgers ProcessLedger accepts; see transactionParticipantObservations.
+//
 // See docs/wallet-backend-validation.md in the stellar-tripwire repo for why this exists
 // and what running it proved.
 package main
@@ -32,10 +38,12 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/alitto/pond/v2"
 	"github.com/stellar/go-stellar-sdk/ingest"
 	"github.com/stellar/go-stellar-sdk/network"
 	"github.com/stellar/go-stellar-sdk/xdr"
 
+	"github.com/stellar/wallet-backend/internal/indexer"
 	"github.com/stellar/wallet-backend/internal/indexer/processors"
 	contract_processors "github.com/stellar/wallet-backend/internal/indexer/processors/contracts"
 	"github.com/stellar/wallet-backend/internal/indexer/types"
@@ -116,6 +124,15 @@ func main() {
 			fmt.Fprintln(os.Stderr, e.ID, "processing ledger:", err)
 			continue
 		}
+
+		participants, err := transactionParticipantObservations(raw)
+		if err != nil {
+			// Not a crash of wallet-backend's processors: the synthetic entries' zeroed
+			// transaction hashes can't go through the hash-matching pipeline at all. Their
+			// other observations still stand; this ledger just reports no participants.
+			fmt.Fprintln(os.Stderr, e.ID, "no participants:", err)
+		}
+		observations = append(observations, participants...)
 
 		emit(map[string]any{"ledger": e.ID, "observations": observations})
 	}
@@ -315,4 +332,56 @@ func canonicalTrustlineAsset(a xdr.TrustLineAsset) (string, bool) {
 func signerKeyStorable(signerKey string) bool {
 	_, err := types.SignerKeyBytea(signerKey).Value()
 	return err == nil
+}
+
+// transactionParticipantObservations runs wallet-backend's real, unmodified ledger
+// pipeline -- indexer.NewIndexer + indexer.ProcessLedger, the same entry point live
+// ingestion uses, with no database -- and reports the participant set the resulting
+// IndexerBuffer holds for each transaction. That set is what wallet-backend writes to
+// transactions_accounts, so a participant missing here is a participant missing from the
+// account's transaction history.
+//
+// The manifest doesn't record a network, and a transaction hash covers the network
+// passphrase, so this tries testnet then pubnet and keeps the first ProcessLedger accepts:
+// only the right network's hash matches the meta, and a wrong one fails with "unknown tx
+// hash" rather than producing anything.
+func transactionParticipantObservations(raw []byte) ([]observation, error) {
+	var lcm xdr.LedgerCloseMeta
+	if err := xdr.SafeUnmarshal(raw, &lcm); err != nil {
+		return nil, fmt.Errorf("decoding LedgerCloseMeta: %w", err)
+	}
+
+	var errs []string
+	for _, passphrase := range []string{network.TestNetworkPassphrase, network.PublicNetworkPassphrase} {
+		pool := pond.NewPool(1)
+		idx, err := indexer.NewIndexer(passphrase, pool, nil, false)
+		if err != nil {
+			pool.StopAndWait()
+			return nil, fmt.Errorf("creating indexer: %w", err)
+		}
+		buf := indexer.NewIndexerBuffer()
+		_, err = indexer.ProcessLedger(context.Background(), passphrase, lcm, idx, buf)
+		pool.StopAndWait()
+		if err != nil {
+			errs = append(errs, err.Error())
+			continue
+		}
+
+		hashByToID := map[int64]string{}
+		for _, tx := range buf.GetTransactions() {
+			hashByToID[tx.ToID] = string(tx.Hash)
+		}
+		observations := []observation{}
+		for toID, accounts := range buf.GetTransactionsParticipants() {
+			for account := range accounts {
+				observations = append(observations, observation{
+					"kind":             "transaction_participant",
+					"transaction_hash": hashByToID[toID],
+					"account_id":       account,
+				})
+			}
+		}
+		return observations, nil
+	}
+	return nil, fmt.Errorf("ProcessLedger accepted this ledger on neither network: %s", strings.Join(errs, "; "))
 }
